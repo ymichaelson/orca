@@ -50,15 +50,16 @@
 
 - 下载 `dist` 三个产物并校验 `latest.yml` 的 `version`。
 - `gh release create internal-v<version>`（已存在则 `gh release upload --clobber` + 更新说明）上传安装包、blockmap、`latest.yml`。
-- 校验 release 资产齐全后，`gh variable set LAST_UPSTREAM_TAG`。
+- 校验 release 资产齐全后，尝试 `gh variable set LAST_UPSTREAM_TAG`：优先使用可选 secret `INTERNAL_RELEASE_TOKEN`，未配置时回退 `GITHUB_TOKEN`；该步骤 `continue-on-error` 且显式捕获失败，变量更新失败不会让已发布的 release 判为失败。
 
 ### 4. `report-failure`（ubuntu-latest）
 
 当 `build` 或 `publish` 失败且本轮需要构建时：
 
-- 下载 `internal-patch-diagnostics-<version>` 工件（存在则附在 issue 里）。
-- 创建/更新 label 为 `internal-release-failure` 的 issue，标题含上游 tag；同一 tag 已有 open issue 则更新正文，避免每 30 分钟重复刷屏。
-- issue 包含运行链接、build/publish 结果、补丁报告（锚点期望/实际、策略、命中数）和补丁日志尾部。
+- 下载 `internal-patch-diagnostics-<version>` 工件（存在则附在失败报告中）。
+- 先把运行链接、build/publish 结果、补丁报告和补丁日志尾部写入 `GITHUB_STEP_SUMMARY`，保证失败信息始终可见。
+- 再检查仓库 `has_issues`：issues 已禁用则跳过 issue 创建；启用时创建/更新 label 为 `internal-release-failure` 的 issue，同一 tag 已有 open issue 则更新正文，避免每 30 分钟重复刷屏。
+- issue 步骤 `continue-on-error`，创建/更新失败只输出 warning，不掩盖原始 build/publish 失败原因。
 
 失败时不会创建/更新 release，也不会更新 `LAST_UPSTREAM_TAG`。
 
@@ -128,13 +129,15 @@ node scripts/internal/patch-orca-internal.mjs ... --unsigned
 | `WIN_CERT_PFX_BASE64` | Secret | 否 | 代码签名证书 `.pfx` 的 base64。未配置时跳过签名，仍产出未签名安装包。 |
 | `WIN_CERT_PASSWORD` | Secret | 否 | `.pfx` 密码；与 `WIN_CERT_PFX_BASE64` 配对。 |
 | `WIN_PUBLISHER_NAME` | Variable 或 Secret | 建议 | 写入 `electron-builder` 的 `win.signtoolOptions.publisherName`，必须与证书 Subject 的发布者名称一致，否则 `electron-updater` 会拒更新。未配置时保留上游默认值（签名构建需特别确认）。 |
-| `LAST_UPSTREAM_TAG` | Variable | 自动维护 | 发布成功后由流水线用 `gh variable set` 更新；也可提前手动创建。 |
+| `LAST_UPSTREAM_TAG` | Variable | 自动维护 | 发布成功后由流水线尝试用 `gh variable set` 更新；也可提前手动创建。 |
+| `INTERNAL_RELEASE_TOKEN` | Secret | 否 | 可选 PAT/GitHub App token，用于更新 `LAST_UPSTREAM_TAG` 变量；`GITHUB_TOKEN` 无权限写 Actions variables。未配置时变量更新步骤会回退 `GITHUB_TOKEN` 并 non-fatal 跳过失败。 |
 
 权限与设置：
 
 - 仓库 Actions 已启用。
-- Workflow 声明 `permissions: contents: write, issues: write, actions: write`；`publish` job 需要 `contents: write` 建 release，`actions: write` 更新 `LAST_UPSTREAM_TAG`，`report-failure` 需要 `issues: write`。
-- 若组织策略限制 `GITHUB_TOKEN` 写仓库变量，`Update LAST_UPSTREAM_TAG` 会失败；此时可改用 PAT/GitHub App token 或手动维护变量（`resolve` 还会用 fork 是否已有 `internal-v<version>` release 作为跳过依据）。
+- Workflow 声明 `permissions: contents: write, issues: write, actions: write`；`publish` job 需要 `contents: write` 建 release，`actions: write` 尝试更新 `LAST_UPSTREAM_TAG`，`report-failure` 需要 `issues: write` 和 `actions: read`。
+- `GITHUB_TOKEN` 不能写 Actions variables（实测 `HTTP 403: Resource not accessible by integration`）；配置 `INTERNAL_RELEASE_TOKEN` 才能持久化 `LAST_UPSTREAM_TAG`。未配置时变量更新步骤 non-fatal，`resolve` 仍通过 fork 是否已有 `internal-v<version>` release 去重。
+- 若 fork 关闭了 Issues，`report-failure` 会跳过 issue 创建，失败信息仍写入 `GITHUB_STEP_SUMMARY`。
 - 不要提交任何证书或密钥到仓库；所有证书只放 Secrets。
 
 ### 签名行为
@@ -171,11 +174,12 @@ scripts\internal\launch-orca-internal.cmd
 
 ## 失败处理
 
-1. **锚点失配**：`build` job 在补丁步骤失败，不写任何半成品文件；后续构建/发布步骤跳过；诊断工件上传；`report-failure` 创建/更新 issue。
+1. **锚点失配**：`build` job 在补丁步骤失败，不写任何半成品文件；后续构建/发布步骤跳过；诊断工件上传；`report-failure` 写入 step summary，并在仓库启用 issues 时创建/更新 issue。
 2. **编译/打包/校验失败**：同上，不发布、不更新变量。
 3. **发布失败**：不更新 `LAST_UPSTREAM_TAG`（若 release 已建了一半，下次运行 `resolve` 会因 release 存在而跳过；可用 `workflow_dispatch` + `force=true` 重跑覆盖资产）。
 4. **人工重跑**：`workflow_dispatch` 指定 `tag`（默认 latest），必要时 `force=true`。
-5. **上游锚点漂移修复**：根据 issue 中 `patch-report.md` 的 role/file/expected/actual 更新 `scripts/internal/patch-orca-internal.mjs` 的候选锚点后重跑。
+5. **上游锚点漂移修复**：根据 step summary 或 issue 中 `patch-report.md` 的 role/file/expected/actual 更新 `scripts/internal/patch-orca-internal.mjs` 的候选锚点后重跑。
+6. **Issues 被禁用**：`report-failure` 跳过 issue 创建，失败详情仍写入 `GITHUB_STEP_SUMMARY`，不覆盖原始失败原因。
 
 ## 本地验证
 
@@ -203,8 +207,8 @@ python -c "import yaml; yaml.safe_load(open('.github/workflows/internal-release.
 - 真实 Windows 构建/签名/发布尚未本地验证；首次运行建议先用 `workflow_dispatch` 指定已知 tag（如 `v1.4.327`）观察。
 - `INTERNAL_ORIGIN`、`WIN_PUBLISHER_NAME`、证书内容由 owner 提供；当前文档中的 `https://cloud.corp.example` 只是示例占位符。
 - 未签名回退会关闭 `verifyUpdateCodeSignature`；正式分发建议配置证书与匹配的 `WIN_PUBLISHER_NAME`。
-- `GITHUB_TOKEN` 写仓库变量依赖仓库/组织权限设置；若被拒需改用 App token/PAT。
-- 上游若重构 `artifact-cloud-config.ts`、`skill-share-link.ts`、下载源或 `electron-builder.config.cjs` 结构，补丁器会失败并生成 issue；需要按报告更新候选锚点（这是有意的 fail-fast 设计）。
+- `GITHUB_TOKEN` 不能写仓库变量；需配置 `INTERNAL_RELEASE_TOKEN`（PAT/GitHub App）才能更新 `LAST_UPSTREAM_TAG`。未配置时变量更新步骤 non-fatal，去重依赖已存在的 `internal-v<version>` release。
+- 上游若重构 `artifact-cloud-config.ts`、`skill-share-link.ts`、下载源或 `electron-builder.config.cjs` 结构，补丁器会失败并写入 step summary（启用 issues 时同时生成 issue）；需要按报告更新候选锚点（这是有意的 fail-fast 设计）。
 - 补丁器对 `.tsx` 文件无法运行 `node --check`（Node 不解析 JSX），由构建阶段类型检查/编译兜底。
 - 未移植原脚本的 `profile guard`、`native login`、`connector` 强制校验；如需要更严格的隔离/防误用，可后续补充为可选补丁规则。
 - 打包步骤要求 Bun AOT runtime（`config/bundled-bun-aot-runtime.cjs` 存在时 `ORCA_REQUIRE_BUNDLED_BUN_AOT_RUNTIME=1`），与上游 release-cut 对齐；若上游 `build-bun-aot-runtime-asset` 失败会终止发布。

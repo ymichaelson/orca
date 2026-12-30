@@ -427,13 +427,24 @@ jobs:
           done
 
       - name: Update LAST_UPSTREAM_TAG variable
+        continue-on-error: true
         shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
+          RELEASE_TOKEN: ${{ secrets.INTERNAL_RELEASE_TOKEN }}
+          GH_TOKEN: ${{ secrets.INTERNAL_RELEASE_TOKEN || github.token }}
           UPSTREAM_TAG: ${{ needs.resolve.outputs.tag }}
         run: |
           set -euo pipefail
-          gh variable set LAST_UPSTREAM_TAG --body "$UPSTREAM_TAG" --repo "$GITHUB_REPOSITORY"
+          if [[ -z "${RELEASE_TOKEN}" ]]; then
+            echo "::notice::INTERNAL_RELEASE_TOKEN is not configured; attempting LAST_UPSTREAM_TAG update with GITHUB_TOKEN (non-fatal)."
+          fi
+          if gh variable set LAST_UPSTREAM_TAG --body "$UPSTREAM_TAG" --repo "$GITHUB_REPOSITORY"; then
+            echo "Updated LAST_UPSTREAM_TAG to $UPSTREAM_TAG."
+            echo "- LAST_UPSTREAM_TAG: updated to \`$UPSTREAM_TAG\`" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::warning::Could not update LAST_UPSTREAM_TAG; release is published and resolve deduplicates via the existing internal release. Configure INTERNAL_RELEASE_TOKEN to persist the variable."
+            echo "- LAST_UPSTREAM_TAG: not updated (non-fatal; existing release check deduplicates)" >> "$GITHUB_STEP_SUMMARY"
+          fi
 
   report-failure:
     needs: [resolve, build, publish]
@@ -454,10 +465,9 @@ jobs:
             --name "internal-patch-diagnostics-${{ needs.resolve.outputs.version }}" \
             --dir diagnostics || true
 
-      - name: Create or update failure issue
+      - name: Write failure summary
         shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
           UPSTREAM_TAG: ${{ needs.resolve.outputs.tag }}
           VERSION: ${{ needs.resolve.outputs.version }}
           BUILD_RESULT: ${{ needs.build.result }}
@@ -485,6 +495,27 @@ jobs:
             tail -n 200 diagnostics/patch-output.log >> "$body"
             echo '```' >> "$body"
           fi
+          echo "## Internal release failure" >> "$GITHUB_STEP_SUMMARY"
+          cat "$body" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Create or update failure issue
+        continue-on-error: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          set -euo pipefail
+          body="$RUNNER_TEMP/issue-body.md"
+          if [[ ! -f "$body" ]]; then
+            echo "::warning::Failure summary body is missing; skipping failure issue update."
+            exit 0
+          fi
+          has_issues="$(gh api "repos/${GITHUB_REPOSITORY}" --jq '.has_issues' 2>/dev/null || echo false)"
+          if [[ "$has_issues" != "true" ]]; then
+            echo "::notice::Issues are disabled for ${GITHUB_REPOSITORY}; skipping failure issue. Failure details were written to the step summary."
+            exit 0
+          fi
           gh label create internal-release-failure \
             --color d93f0b \
             --description 'Internal release pipeline failure' \
@@ -492,12 +523,19 @@ jobs:
           existing="$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --label internal-release-failure --limit 100 --json number,title \
             | jq -r --arg tag "$UPSTREAM_TAG" '.[] | select(.title | contains($tag)) | .number' | head -n 1 || true)"
           if [[ -n "$existing" ]]; then
-            gh issue edit "$existing" --body-file "$body" --repo "$GITHUB_REPOSITORY"
-            echo "Updated issue #$existing"
+            if gh issue edit "$existing" --body-file "$body" --repo "$GITHUB_REPOSITORY"; then
+              echo "Updated issue #$existing"
+            else
+              echo "::warning::Could not update failure issue #$existing; failure details remain in the step summary."
+            fi
           else
-            gh issue create \
+            if gh issue create \
               --title "[internal-release] $UPSTREAM_TAG build failed" \
               --body-file "$body" \
               --label internal-release-failure \
-              --repo "$GITHUB_REPOSITORY"
+              --repo "$GITHUB_REPOSITORY"; then
+              echo "Created failure issue."
+            else
+              echo "::warning::Could not create failure issue; failure details remain in the step summary."
+            fi
           fi
