@@ -1,0 +1,503 @@
+name: Internal Release Pipeline
+
+# Polls stablyai/orca for the latest published release, patches the checked-out
+# tag with content anchors, builds a Windows installer, and publishes
+# internal-v<version> in this fork. Never pins an upstream version.
+
+on:
+  schedule:
+    - cron: '*/30 * * * *'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Upstream release tag (e.g. v1.4.327). Leave empty for the latest stable release.'
+        required: false
+        type: string
+        default: ''
+      force:
+        description: 'Rebuild and republish even if internal-v<version> or LAST_UPSTREAM_TAG already matches'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  issues: write
+  actions: write
+
+concurrency:
+  group: internal-release
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: stablyai/orca
+  INTERNAL_RELEASE_PREFIX: internal-v
+
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
+      release_tag: ${{ steps.resolve.outputs.release_tag }}
+      should_build: ${{ steps.resolve.outputs.should_build }}
+      reason: ${{ steps.resolve.outputs.reason }}
+    steps:
+      - name: Resolve upstream release and fork state
+        id: resolve
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_TAG: ${{ inputs.tag }}
+          FORCE: ${{ inputs.force }}
+          REPO: ${{ github.repository }}
+          INTERNAL_ORIGIN: ${{ vars.INTERNAL_ORIGIN }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${REQUESTED_TAG}" ]]; then
+            TAG="${REQUESTED_TAG}"
+            if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$ ]]; then
+              echo "::error::Unsupported upstream release tag '$TAG'; expected vX.Y.Z."
+              exit 1
+            fi
+            release_json="$(gh api "repos/${UPSTREAM_REPO}/releases/tags/${TAG}")"
+          else
+            release_json="$(gh api "repos/${UPSTREAM_REPO}/releases/latest")"
+            TAG="$(jq -r '.tag_name' <<<"$release_json")"
+            if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$ ]]; then
+              echo "::error::Unsupported upstream release tag '$TAG'; expected vX.Y.Z."
+              exit 1
+            fi
+          fi
+          DRAFT="$(jq -r '.draft' <<<"$release_json")"
+          PRERELEASE="$(jq -r '.prerelease' <<<"$release_json")"
+          if [[ "$DRAFT" == "true" ]]; then
+            echo "::error::Upstream release $TAG is still a draft."
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+          RELEASE_TAG="${INTERNAL_RELEASE_PREFIX}${VERSION}"
+
+          release_exists=false
+          if gh release view "$RELEASE_TAG" --repo "$REPO" >/dev/null 2>&1; then
+            release_exists=true
+          fi
+          last_tag="$(gh variable get LAST_UPSTREAM_TAG --repo "$REPO" 2>/dev/null | tr -d '\r' | xargs || true)"
+
+          if [[ "$FORCE" == "true" ]]; then
+            SHOULD_BUILD=true
+            REASON="forced by workflow_dispatch"
+          elif [[ "$release_exists" == "true" ]]; then
+            SHOULD_BUILD=false
+            REASON="fork release ${RELEASE_TAG} already exists"
+          elif [[ "$last_tag" == "$TAG" ]]; then
+            SHOULD_BUILD=false
+            REASON="LAST_UPSTREAM_TAG already ${TAG}"
+          else
+            SHOULD_BUILD=true
+            REASON="new upstream release ${TAG}"
+          fi
+
+          if [[ "$SHOULD_BUILD" == "true" && -z "$INTERNAL_ORIGIN" ]]; then
+            echo "::error::Repository variable INTERNAL_ORIGIN is required before building (Settings -> Secrets and variables -> Actions -> Variables)."
+            exit 1
+          fi
+
+          {
+            echo "tag=$TAG"
+            echo "version=$VERSION"
+            echo "release_tag=$RELEASE_TAG"
+            echo "should_build=$SHOULD_BUILD"
+            echo "reason=$REASON"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### Internal release resolve"
+            echo ""
+            echo "- upstream tag: \`$TAG\`"
+            echo "- internal version: \`$VERSION\`"
+            echo "- internal release tag: \`$RELEASE_TAG\`"
+            echo "- prerelease: \`$PRERELEASE\`"
+            echo "- fork release exists: \`$release_exists\`"
+            echo "- LAST_UPSTREAM_TAG: \`${last_tag:-<unset>}\`"
+            echo "- build: \`$SHOULD_BUILD\` ($REASON)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    needs: resolve
+    if: needs.resolve.outputs.should_build == 'true'
+    runs-on: windows-2022
+    timeout-minutes: 150
+    permissions:
+      contents: read
+    env:
+      ORCA_BACKGROUND_LAUNCH: '1'
+      JOBS: max
+      NODE_OPTIONS: --max-old-space-size=4096
+      INTERNAL_ORIGIN: ${{ vars.INTERNAL_ORIGIN }}
+      WIN_PUBLISHER_NAME: ${{ vars.WIN_PUBLISHER_NAME || secrets.WIN_PUBLISHER_NAME }}
+      WIN_CERT_PFX_BASE64: ${{ secrets.WIN_CERT_PFX_BASE64 }}
+      WIN_CERT_PASSWORD: ${{ secrets.WIN_CERT_PASSWORD }}
+      INTERNAL_VERSION: ${{ needs.resolve.outputs.version }}
+      UPSTREAM_TAG: ${{ needs.resolve.outputs.tag }}
+    steps:
+      - name: Checkout upstream release
+        uses: actions/checkout@v6
+        with:
+          repository: stablyai/orca
+          ref: ${{ needs.resolve.outputs.tag }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Checkout internal pipeline scripts
+        uses: actions/checkout@v6
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ github.sha }}
+          path: .internal-pipeline
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Stage pipeline scripts outside the build tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/internal-pipeline"
+          cp -R .internal-pipeline/scripts/internal "$RUNNER_TEMP/internal-pipeline"
+          rm -rf .internal-pipeline
+          node --check "$RUNNER_TEMP/internal-pipeline/patch-orca-internal.mjs"
+          node --check "$RUNNER_TEMP/internal-pipeline/verify-packaged-build.mjs"
+
+      - name: Apply internal patches
+        shell: bash
+        env:
+          PUBLISH_OWNER: ${{ github.repository_owner }}
+          PUBLISH_REPO: ${{ github.event.repository.name }}
+        run: |
+          set -euo pipefail
+          set -o pipefail
+          args=(--repo . --origin "$INTERNAL_ORIGIN" --publish-owner "$PUBLISH_OWNER" --publish-repo "$PUBLISH_REPO" --report "$RUNNER_TEMP/patch-report.md")
+          if [[ -n "$WIN_PUBLISHER_NAME" ]]; then
+            args+=(--publisher "$WIN_PUBLISHER_NAME")
+          fi
+          if [[ -z "$WIN_CERT_PFX_BASE64" ]]; then
+            args+=(--unsigned)
+          fi
+          node "$RUNNER_TEMP/internal-pipeline/patch-orca-internal.mjs" "${args[@]}" 2>&1 | tee "$RUNNER_TEMP/patch-output.log"
+
+      - name: Prepare code signing certificate
+        if: env.WIN_CERT_PFX_BASE64 != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf '%s' "$WIN_CERT_PFX_BASE64" | base64 -d > "$RUNNER_TEMP/win-cert.pfx"
+          echo "CSC_LINK=$RUNNER_TEMP/win-cert.pfx" >> "$GITHUB_ENV"
+
+      - name: Ensure Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v cargo >/dev/null 2>&1; then
+            rustup toolchain install stable --profile minimal
+            rustup default stable
+          fi
+          cargo --version
+
+      - name: Setup pnpm
+        uses: pnpm/setup@v2
+        with:
+          install: false
+
+      - name: Setup Node.js
+        id: setup-node
+        uses: actions/setup-node@v6
+        with:
+          node-version-file: package.json
+          package-manager-cache: false
+
+      - name: Resolve electron-builder download versions
+        id: eb-versions
+        shell: bash
+        run: node -p "const d = require('./package.json').devDependencies; 'versions=electron' + d.electron + '-builder' + d['electron-builder']" >> "$GITHUB_OUTPUT"
+
+      - name: Cache electron-builder downloads
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~\AppData\Local\electron\Cache
+            ~\AppData\Local\electron-builder\Cache
+          key: electron-builder-win-${{ steps.eb-versions.outputs.versions }}
+          restore-keys: |
+            electron-builder-win-electron
+
+      - name: Install dependencies
+        uses: nick-fields/retry@v4
+        with:
+          timeout_minutes: 20
+          max_attempts: 3
+          retry_wait_seconds: 30
+          command: pnpm install --frozen-lockfile --ignore-scripts
+
+      - name: Build internal packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -d node_modules/bun ]; then
+            pnpm rebuild bun
+          fi
+          pnpm run --if-present build:packages
+
+      - name: Prepare Windows Electron native runtime
+        uses: ./.github/actions/prepare-native-runtime
+        with:
+          native-runtime: electron
+          node-version: ${{ steps.setup-node.outputs.node-version }}
+          persist-native-cache: 'false'
+
+      - name: Install mobile dependencies
+        uses: ./.github/actions/install-mobile-dependencies
+
+      - name: Prebuild desktop Rust helpers
+        shell: bash
+        run: |
+          set -euo pipefail
+          for helper in windows-cli-launcher windows-agent-hook; do
+            script="config/scripts/native-build/windows/build-$helper.mjs"
+            if [ -f "$script" ]; then
+              node "$script"
+            fi
+          done
+          for helper in orca-terminal-host orca-sidecar; do
+            script="config/scripts/native-build/build-$helper.mjs"
+            if [ -f "$script" ]; then
+              node "$script"
+            fi
+          done
+
+      - name: Build Bun AOT runtime asset (optional)
+        id: bun-aot
+        uses: ./.github/actions/build-bun-aot-runtime-asset
+
+      - name: Build app
+        shell: bash
+        run: pnpm run build:release
+
+      - name: Package Windows artifacts
+        shell: bash
+        env:
+          ORCA_REUSE_PREPARED_NATIVE_RUNTIME: '1'
+          CSC_KEY_PASSWORD: ${{ secrets.WIN_CERT_PASSWORD }}
+          ORCA_BUNDLED_BUN_AOT_RUNTIME: ${{ hashFiles('.build/bun-aot-runtime/orca-runtime-win32-x64.exe') != '' && '.build/bun-aot-runtime/orca-runtime-win32-x64.exe' || '' }}
+          ORCA_REQUIRE_BUNDLED_BUN_AOT_RUNTIME: ${{ hashFiles('config/bundled-bun-aot-runtime.cjs') != '' && '1' || '' }}
+        run: |
+          set -euo pipefail
+          runtime_script="$(if [ -f config/scripts/native-build/node-addons/ensure-native-runtime.mjs ]; then printf %s config/scripts/native-build/node-addons/ensure-native-runtime.mjs; else printf %s config/scripts/ensure-native-runtime.mjs; fi)"
+          node "$runtime_script" --runtime=electron
+          pnpm exec electron-builder --config config/electron-builder.config.cjs --win --publish never
+
+      - name: Verify packaged build
+        shell: bash
+        env:
+          PUBLISH_OWNER: ${{ github.repository_owner }}
+          PUBLISH_REPO: ${{ github.event.repository.name }}
+        run: |
+          set -euo pipefail
+          node "$RUNNER_TEMP/internal-pipeline/verify-packaged-build.mjs" \
+            --dist dist \
+            --origin "$INTERNAL_ORIGIN" \
+            --version "$INTERNAL_VERSION" \
+            --publish-owner "$PUBLISH_OWNER" \
+            --publish-repo "$PUBLISH_REPO"
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: internal-windows-${{ needs.resolve.outputs.version }}
+          path: |
+            dist/orca-windows-setup.exe
+            dist/orca-windows-setup.exe.blockmap
+            dist/latest.yml
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+      - name: Upload patch diagnostics
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: internal-patch-diagnostics-${{ needs.resolve.outputs.version }}
+          path: |
+            ${{ runner.temp }}/patch-report.md
+            ${{ runner.temp }}/patch-output.log
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Remove temporary certificate
+        if: always()
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/win-cert.pfx"
+
+  publish:
+    needs: [resolve, build]
+    if: needs.resolve.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: internal-windows-${{ needs.resolve.outputs.version }}
+          path: release-assets
+
+      - name: Validate release assets
+        shell: bash
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          for file in orca-windows-setup.exe orca-windows-setup.exe.blockmap latest.yml; do
+            if [[ ! -s "release-assets/$file" ]]; then
+              echo "::error::Missing or empty release asset: $file"
+              exit 1
+            fi
+          done
+          manifest_version="$(awk -F': *' '/^version:/{print $2; exit}' release-assets/latest.yml | tr -d "'\"\r")"
+          if [[ "$manifest_version" != "$VERSION" ]]; then
+            echo "::error::latest.yml version '$manifest_version' does not match expected '$VERSION'"
+            exit 1
+          fi
+          if ! grep -q 'orca-windows-setup.exe' release-assets/latest.yml; then
+            echo "::error::latest.yml does not reference orca-windows-setup.exe"
+            exit 1
+          fi
+
+      - name: Create or update internal release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.release_tag }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+          UPSTREAM_TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          set -euo pipefail
+          notes="$RUNNER_TEMP/release-notes.md"
+          {
+            echo "Internal Orca Windows build for upstream release \`$UPSTREAM_TAG\`."
+            echo ""
+            echo "- Version: \`$VERSION\`"
+            echo "- Upstream source: https://github.com/stablyai/orca/releases/tag/$UPSTREAM_TAG"
+          } > "$notes"
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" \
+              release-assets/orca-windows-setup.exe \
+              release-assets/orca-windows-setup.exe.blockmap \
+              release-assets/latest.yml \
+              --clobber --repo "$GITHUB_REPOSITORY"
+            gh release edit "$RELEASE_TAG" --notes-file "$notes" --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$RELEASE_TAG" \
+              release-assets/orca-windows-setup.exe \
+              release-assets/orca-windows-setup.exe.blockmap \
+              release-assets/latest.yml \
+              --title "Orca Internal v$VERSION" \
+              --notes-file "$notes" \
+              --repo "$GITHUB_REPOSITORY"
+          fi
+
+      - name: Verify release assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          assets="$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')"
+          for file in orca-windows-setup.exe orca-windows-setup.exe.blockmap latest.yml; do
+            if ! grep -qx "$file" <<<"$assets"; then
+              echo "::error::Release $RELEASE_TAG is missing $file"
+              exit 1
+            fi
+          done
+
+      - name: Update LAST_UPSTREAM_TAG variable
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          set -euo pipefail
+          gh variable set LAST_UPSTREAM_TAG --body "$UPSTREAM_TAG" --repo "$GITHUB_REPOSITORY"
+
+  report-failure:
+    needs: [resolve, build, publish]
+    if: always() && needs.resolve.outputs.should_build == 'true' && (needs.build.result != 'success' || needs.publish.result != 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      issues: write
+      actions: read
+    steps:
+      - name: Download patch diagnostics
+        continue-on-error: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \
+            --name "internal-patch-diagnostics-${{ needs.resolve.outputs.version }}" \
+            --dir diagnostics || true
+
+      - name: Create or update failure issue
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_TAG: ${{ needs.resolve.outputs.tag }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+          BUILD_RESULT: ${{ needs.build.result }}
+          PUBLISH_RESULT: ${{ needs.publish.result }}
+        run: |
+          set -euo pipefail
+          body="$RUNNER_TEMP/issue-body.md"
+          {
+            echo "Automated internal release failure for upstream \`$UPSTREAM_TAG\` (version \`$VERSION\`)."
+            echo ""
+            echo "- Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            echo "- build result: \`$BUILD_RESULT\`"
+            echo "- publish result: \`$PUBLISH_RESULT\`"
+            echo ""
+          } > "$body"
+          if [[ -f diagnostics/patch-report.md ]]; then
+            echo "## Patch report" >> "$body"
+            echo '```markdown' >> "$body"
+            head -n 400 diagnostics/patch-report.md >> "$body"
+            echo '```' >> "$body"
+          fi
+          if [[ -f diagnostics/patch-output.log ]]; then
+            echo "## Patch output (tail)" >> "$body"
+            echo '```text' >> "$body"
+            tail -n 200 diagnostics/patch-output.log >> "$body"
+            echo '```' >> "$body"
+          fi
+          gh label create internal-release-failure \
+            --color d93f0b \
+            --description 'Internal release pipeline failure' \
+            --repo "$GITHUB_REPOSITORY" 2>/dev/null || true
+          existing="$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --label internal-release-failure --limit 100 --json number,title \
+            | jq -r --arg tag "$UPSTREAM_TAG" '.[] | select(.title | contains($tag)) | .number' | head -n 1 || true)"
+          if [[ -n "$existing" ]]; then
+            gh issue edit "$existing" --body-file "$body" --repo "$GITHUB_REPOSITORY"
+            echo "Updated issue #$existing"
+          else
+            gh issue create \
+              --title "[internal-release] $UPSTREAM_TAG build failed" \
+              --body-file "$body" \
+              --label internal-release-failure \
+              --repo "$GITHUB_REPOSITORY"
+          fi
